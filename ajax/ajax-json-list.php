@@ -28,7 +28,9 @@ This file is part of Strongman.
 
     if (file_exists("$datapath/$hashPass")) {
 	$aalldata = parse_ini_file("$datapath/$hashPass",true);
-	array_shift($aalldata); // account array
+// parse_ini_file returns false on a corrupt vault; array_shift(false) is fatal on PHP 8
+	if ($aalldata === false) $aalldata = array();
+	else array_shift($aalldata); // account array
 	foreach($aalldata as $domain => $adata) {
 		foreach($adata as $user => $value) {
 			$inf = "";
@@ -39,7 +41,11 @@ This file is part of Strongman.
 			$inf .= ' ' . intval((time()-$changed)/86400) . 'd ';
 			$inf .= ((count($ary)>5) ? "AES" : "computed");
 			$inf .= ((strlen($ary[3])>0) ? "+notes" : "");
-			$work = array( "data" => $domain . ": " . $user . $inf, "opts" => implode(',',$ary));
+// "dom"/"usr" are authoritative. "data" is a display string only: packing the two into
+// it and re-parsing with a regex silently truncated any username containing a space.
+// A numeric section name comes back from parse_ini_file as an int, so cast.
+			$work = array( "dom" => (string)$domain, "usr" => (string)$user,
+				"data" => $domain . ": " . $user . $inf, "opts" => implode(',',$ary));
 			$result[$thiscat][] = $work;
 		}
 	}

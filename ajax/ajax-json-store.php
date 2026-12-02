@@ -26,6 +26,16 @@ function remove_notes ($opts) {
 	array_splice($awork,3,1);
 	return implode(",",$awork);
 }
+// Strip BOTH ciphertext fields (5 = password, 3 = notes). Since v2 every record is
+// sealed with a fresh random nonce, so the ciphertext differs on every save even when
+// the plaintext is identical. Comparing the raw blob would flag every save as changed.
+// Splice index 5 before index 3 or the second splice hits the wrong field.
+function remove_ct ($opts) {
+	$awork = explode(",",$opts);
+	if (count($awork) > 5) array_splice($awork,5,1);
+	array_splice($awork,3,1);
+	return implode(",",$awork);
+}
     $hashPass = json_decode(stripslashes($_POST["hPass"]));
     $check = json_decode(stripslashes($_POST["check"]));
     $entries = json_decode(stripslashes($_POST["entries"]),true);
@@ -73,9 +83,17 @@ var exists = (retval & (1 << 3)); // check only: domain  + username has stored p
 // when checking bits, enclose in parens before negating
 	if (!($retval & 1)) {
 		foreach ($entries as $entry) {
-			$domain = preg_replace('/[?{}|&~!()^"]/',"",$entry["domain"]);
+// Spaces INSIDE a domain are fine and are deliberately preserved. Leading/trailing ones
+// are not: ini section names are not trimmed by the parser but ini keys are, so an
+// untrimmed section becomes a ghost that can be read and deleted but never updated.
+// ; ] [ ' and newlines make parse_ini_file return false for the entire vault.
+			$domain = preg_replace('/[?{}|&~!()^";\[\]\'\r\n]/',"",$entry["domain"]);
+			$domain = trim($domain);
 			if (strlen($domain) > 100) continue;
-			$user = preg_replace('/[?{}|&~!()^"]/',"",$entry["user"]);
+			$user = trim(preg_replace('/[?{}|&~!()^";\[\]\'\r\n]/',"",$entry["user"]));
+// a bare true/false/on/off/yes/no/null/none as an ini KEY is a syntax error that makes
+// the whole vault unreadable
+			if (preg_match('/^(true|false|on|off|yes|no|null|none)$/i',$user)) continue;
 			if (strlen($user) > 70 ) continue;
 			$options = $entry["opts"];
 			$awork = explode(",",$options);
@@ -84,16 +102,22 @@ var exists = (retval & (1 << 3)); // check only: domain  + username has stored p
 				$cont = ($awork[0] > 0 and $awork[0] < 16);
 				if ($cont) $cont = ($awork[1] > 3 and $awork[1] < 35);
 				if ($cont) $cont = ($awork[2] > -1 and $awork[2] < 100);
-				if ($cont) $cont = (preg_match('/[?{}|&~!()^"]/',$awork[3]) === 0 and strlen($awork[3])<1280);
-				if ($cont and sizeof($awork)>5) $cont = (preg_match('/[?{}|&~!()^"]/',$awork[5]) === 0 and strlen($awork[5])<400);
+				if ($cont) $cont = (preg_match('/[?{}|&~!()^"]/',$awork[3]) === 0 and strlen($awork[3])<2000);
+				if ($cont and sizeof($awork)>5) $cont = (preg_match('/[?{}|&~!()^"]/',$awork[5]) === 0 and strlen($awork[5])<1000);
 			}
 			if (!$cont) continue;
 			$warn = false;
 			$changed = true;
 			if (isset($config_data[$domain][$user])) {
 				$work = $config_data[$domain][$user];
-				$changed = (substr($work,0,strrpos($work,',')) != $options);
-				$warn = $changed;
+				$notime = substr($work,0,strrpos($work,','));
+// $changed gates the WRITE, so it must consider everything: a password-only edit changes
+// nothing but the ciphertext, and skipping that would silently discard the user's save.
+				$changed = ($notime != $options);
+// $warn gates the "already exists, overwrite?" prompt. Ciphertext is opaque here and is
+// re-randomised on every save, so comparing it would prompt every time. The client
+// compares the decrypted plaintext and prompts on top of this.
+				$warn = (remove_ct($notime) != remove_ct($options));
 			}
 			if ($check) {
 				if ($warn) $retval += 8;
@@ -101,13 +125,16 @@ var exists = (retval & (1 << 3)); // check only: domain  + username has stored p
 				echo json_encode( array($retval,$start_date) );
 				return;
 			} elseif ($changed) {
+// $stamp is per-entry: $curtime used to be clobbered here and leaked into later entries
+				$stamp = $curtime;
 				if (isset($config_data[$domain][$user])) {
 					$work = $config_data[$domain][$user];
 					$lastcomma = strrpos($work,',');
 					$notime = substr($work,0,$lastcomma);
-					if ($multiple or remove_notes($notime) == remove_notes($options)) $curtime = substr($work,$lastcomma);
+// +1 or the leading comma is kept and line below adds a second, yielding ",,<time>"
+					if ($multiple or remove_notes($notime) == remove_notes($options)) $stamp = substr($work,$lastcomma+1);
 				}
-				$config_data[$domain][$user]=$options . ",$curtime" ;
+				$config_data[$domain][$user]=$options . ",$stamp" ;
 			}
 		}
 		ksort($config_data);

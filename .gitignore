@@ -2,3 +2,9 @@
 /data-source/*
 !/data-source/
 !/data-source/.htaccess
+# pre-v2-migration working copies, delete once the migration is verified
+/index-old.php
+/ajax-old/
+/data-source.bak.*/
+# v2 migration test suite - untracked for now; commit it if you want it kept
+/migration-tests/

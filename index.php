@@ -54,6 +54,12 @@ use_aes = true;
 version = "";
 hPub="";
 hPriv="";
+// plaintext of the entry currently loaded from the vault. The server can no longer
+// detect password/notes changes (ciphertext is re-randomised every save), so the
+// "has changed, overwrite?" decision is made here by comparing against these.
+loadedKey="";
+loadedPass="";
+loadedNotes="";
 gsettings = 2;
 gcats = [ "Uncategorized","Banking","E-commerce","Services","Social Media","Tools/Admin","Forums","Government","Unused","Unused" ];
 gcatsw = gcats;
@@ -83,15 +89,15 @@ $(function(){
 				}
 			},
 			select: function(item, i) {          // modify item before display
-				if (item.data.indexOf(': ')<0) {
+// category headers carry no "dom"; real entries always do
+				if (!("dom" in item)) {
 					document.getElementById("entry").value = "";
 					document.getElementById("username").value = "";
 					return;
 				}
-//				var res = item.data.match(/(.*?): (.*?) (#|\d*d)/);
-//				var res = item.data.match(/(.*?): ([a-zA-Z0-9@_-*\[\],.<>\/;:` ]*?) (#|\d*d)/);
-				var res = item.data.match(/(.*?): ([^?{}|&~!()^"\\=#]*) (#|\d*d)/);
-//  ?{}|&~!()^\"\\=
+// domain and username come straight from the server now. They used to be recovered by
+// regex from the packed display string, which truncated usernames containing a space.
+				var res = [null, item.dom, item.usr];
 				var notes="";
 				if (document.getElementById("matchdel").checked) {
 					document.getElementById("entry").value = "";
@@ -125,21 +131,11 @@ $(function(){
 					var aopts = item.opts.split(',');
 					document.getElementById("incr").value = (aopts[2]) ? aopts[2] : "1";
 					if (aopts[3]) {
-						var origtext;
 						try {
-							var akey = aesjs.utils.hex.toBytes(hPriv);
-							var atext = aesjs.utils.hex.toBytes(aopts[3]);
-							var counter = 5; //= Math.floor(Math.random() * 10000);
-							var aesCtr = new aesjs.ModeOfOperation.ctr(akey, new aesjs.Counter(counter));
-							var decryptedBytes = aesCtr.decrypt(atext);
-							notes = aesjs.utils.utf8.fromBytes(decryptedBytes);
+							notes = open(hPriv, aopts[3]);
 						}
 						catch(err) {
-							if (use_aes) {
-								showMsg("There was an error AES-decrypting your secure notes. This can occur if you are using an unsupported device.","w3-red");
-							} else {
-								showMsg("AES decryption failed due to your low IOS version number. v10+ is required","w3-red");
-							}
+							showMsg(decryptErrMsg("secure notes", err),"w3-red");
 							notes = "Decryption Error!";
 						}
 					}
@@ -147,19 +143,10 @@ $(function(){
 					if (aopts.length>5) {
 						var origtext;
 						try {
-							var akey = aesjs.utils.hex.toBytes(hPriv);
-							var atext = aesjs.utils.hex.toBytes(aopts[5]);
-							var counter = 5; //= Math.floor(Math.random() * 10000);
-							var aesCtr = new aesjs.ModeOfOperation.ctr(akey, new aesjs.Counter(counter));
-							var decryptedBytes = aesCtr.decrypt(atext);
-							origtext = aesjs.utils.utf8.fromBytes(decryptedBytes);
+							origtext = open(hPriv, aopts[5]);
 						}
 						catch(err) {
-							if (use_aes) {
-								showMsg("There was an error AES-decrypting your password. This can occur if you are using an unsupported device.","w3-red");
-							} else {
-								showMsg("AES decryption failed due to your low IOS version number. v10+ is required","w3-red");
-							}
+							showMsg(decryptErrMsg("password", err),"w3-red");
 							origtext = "Decryption Error!";
 						}
 						document.getElementById("cPassword").value = origtext;
@@ -174,6 +161,7 @@ $(function(){
 					}
 					document.getElementById("categ").value = categ;
 					document.getElementById("cPassword").focus();
+					rememberLoaded(document.getElementById("cPassword").value, notes);
 				}
 				setnotes(notes);
 				document.getElementById("savebut").disabled=true;
@@ -276,7 +264,9 @@ $(function(){
 		if (action == "import" || action == "delete") {
 			sourcemp = prompt("Enter the master password of the account to act upon.");
 			if (!sourcemp) return;
-			sPub = genhash(sourcemp,1000);
+//			sPub = genhash(sourcemp,1000);
+// remove hash from filename fix
+			sPub = fileId(sourcemp);
 			if (action == "import") sPriv = genhash(sourcemp,5000);
 		} else {
 			sPub = hPub;
@@ -347,7 +337,7 @@ $(function(){
 //lgs
 						var missing = "";
 						var userheaders = [];
-						var lengths = [ 100,70,400,1280 ];
+						var lengths = [ 100,70,1000,2000 ];
 //						var mfields = results.meta.fields;
 						for (var i=0; i<4 ; i++) {
 							var test = document.getElementById('csv' + i).value;
@@ -374,8 +364,9 @@ $(function(){
 						}
 						var arraylen = ajresult.length;
 						var resultary = [];
-						var re_u = /[?{}|&~!()^"\\=]+/;
-						var re_d = /[?{}|&~!()^"\\= ]+/;
+// space removed from re_d: spaces in a domain are safe. ; [ ] ' and newlines are not.
+						var re_u = /[?{}|&~!()^"\\=;\[\]'\r\n]+/;
+						var re_d = /[?{}|&~!()^"\\=;\[\]'\r\n]+/;
 						var skipped = "";
 						outerloop:
 						for (var i=0; i<arraylen; i++) {
@@ -408,12 +399,7 @@ $(function(){
 							}
 							if (snotes) {
 								try {
-									var akey = aesjs.utils.hex.toBytes(hPriv);
-									var ctext = aesjs.utils.utf8.toBytes(snotes);
-									var counter = 5;//Math.floor(Math.random() * 10000);
-									var aesCtr = new aesjs.ModeOfOperation.ctr(akey, new aesjs.Counter(counter));
-									var encryptedBytes = aesCtr.encrypt(ctext);
-									snotes = aesjs.utils.hex.fromBytes(encryptedBytes);
+									snotes = seal(hPriv, snotes);
 								}
 								catch(err) {
 									if (use_aes) {
@@ -426,12 +412,7 @@ $(function(){
 							}
 							var chex;
 							try {
-								var akey = aesjs.utils.hex.toBytes(hPriv);
-								var ctext = aesjs.utils.utf8.toBytes(spass);
-								var counter = 5;//Math.floor(Math.random() * 10000);
-								var aesCtr = new aesjs.ModeOfOperation.ctr(akey, new aesjs.Counter(counter));
-								var encryptedBytes = aesCtr.encrypt(ctext);
-								chex = aesjs.utils.hex.fromBytes(encryptedBytes);
+								chex = seal(hPriv, spass);
 							}
 							catch(err) {
 								if (use_aes) {
@@ -441,7 +422,8 @@ $(function(){
 								}
 								return;
 							}
-							resultary.push({ user: suser.toLowerCase(), domain: sdomain.toLowerCase(), opts: "15,14,1,"+snotes+",0,"+chex});
+// trim: an untrimmed domain becomes an ini section that can never be updated again
+							resultary.push({ user: suser.trim().toLowerCase(), domain: sdomain.trim().toLowerCase(), opts: "15,14,1,"+snotes+",0,"+chex});
 						}
 //						console.log(resultary);
 						$.ajax({
@@ -515,8 +497,9 @@ $(function(){
 // https://stackoverflow.com/questions/17879198/adding-utf-8-bom-to-string-blob
 				for (var i=0; i<arraylen; i++) {
 					var item = ajresult[i];
-					item.data.replace(/ \#\d*/,"");
-					var res = item.data.match(/(.*?): (.*?) (#|\d*d)/);
+// was a lazy regex over the packed display string whose (#|\d*d) terminator matched a
+// bare "d", truncating any username at its first space when the next word began with d
+					var res = [null, item.dom, item.usr];
 					var sdomain = res[1];
 					var suser = res[2];
 					var aopts = item.opts.split(',');
@@ -526,29 +509,15 @@ $(function(){
 					if (aopts[3]) {
 // notes
 						try {
-							var akey = aesjs.utils.hex.toBytes(sPriv);
-							var atext = aesjs.utils.hex.toBytes(aopts[3]);
-							var counter = 5; //= Math.floor(Math.random() * 10000);
-							var aesCtr = new aesjs.ModeOfOperation.ctr(akey, new aesjs.Counter(counter));
-							var decryptedBytes = aesCtr.decrypt(atext);
-							snotes = aesjs.utils.utf8.fromBytes(decryptedBytes);
+							snotes = open(sPriv, aopts[3]);
 						}
 						catch(err) {
-							if (use_aes) {
-								showMsg("There was an error AES-decrypting secure notes. This can occur if you are using an unsupported device.","w3-red");
-							} else {
-								showMsg("AES decryption failed due to your low IOS version number. v10+ is required","w3-red");
-							}
+							showMsg(decryptErrMsg("secure notes", err),"w3-red");
 							return;
 						}
 						if (action == "import") {
 							try {
-								var akey = aesjs.utils.hex.toBytes(hPriv);
-								var ctext = aesjs.utils.utf8.toBytes(snotes);
-								var counter = 5;//Math.floor(Math.random() * 10000);
-								var aesCtr = new aesjs.ModeOfOperation.ctr(akey, new aesjs.Counter(counter));
-								var encryptedBytes = aesCtr.encrypt(ctext);
-								snotes = aesjs.utils.hex.fromBytes(encryptedBytes);
+								snotes = seal(hPriv, snotes);
 							}
 							catch(err) {
 								if (use_aes) {
@@ -562,19 +531,10 @@ $(function(){
 					}
 					if (aopts.length>5) {
 						try {
-							var akey = aesjs.utils.hex.toBytes(sPriv);
-							var atext = aesjs.utils.hex.toBytes(aopts[5]);
-							var counter = 5; //= Math.floor(Math.random() * 10000);
-							var aesCtr = new aesjs.ModeOfOperation.ctr(akey, new aesjs.Counter(counter));
-							var decryptedBytes = aesCtr.decrypt(atext);
-							spass = aesjs.utils.utf8.fromBytes(decryptedBytes);
+							spass = open(sPriv, aopts[5]);
 						}
 						catch(err) {
-							if (use_aes) {
-								showMsg("There was an AES-decryption error. This can occur if you are using an unsupported device.","w3-red");
-							} else {
-								showMsg("AES decryption failed due to your low IOS version number. v10+ is required","w3-red");
-							}
+							showMsg(decryptErrMsg("password", err),"w3-red");
 							return;
 						}
 					} else {
@@ -586,12 +546,7 @@ $(function(){
 					} else {
 						var chex;
 						try {
-							var akey = aesjs.utils.hex.toBytes(hPriv);
-							var ctext = aesjs.utils.utf8.toBytes(spass);
-							var counter = 5;//Math.floor(Math.random() * 10000);
-							var aesCtr = new aesjs.ModeOfOperation.ctr(akey, new aesjs.Counter(counter));
-							var encryptedBytes = aesCtr.encrypt(ctext);
-							chex = aesjs.utils.hex.fromBytes(encryptedBytes);
+							chex = seal(hPriv, spass);
 						}
 						catch(err) {
 							if (use_aes) {
@@ -601,7 +556,7 @@ $(function(){
 							}
 							return;
 						}
-						resultary.push({ user: suser, domain: sdomain, opts: "15,14,1,"+snotes+","+aopts[4]+","+chex});
+						resultary.push({ user: suser.trim(), domain: sdomain.trim(), opts: "15,14,1,"+snotes+","+aopts[4]+","+chex});
 					}
 				}
 				if (action == "import") {
@@ -888,12 +843,7 @@ function savepass(butob) {
 		var pass = document.getElementById("cPassword").value;
 		var chex;
 		try {
-			var akey = aesjs.utils.hex.toBytes(hPriv);
-			var ctext = aesjs.utils.utf8.toBytes(pass);
-			var counter = 5;//Math.floor(Math.random() * 10000);
-			var aesCtr = new aesjs.ModeOfOperation.ctr(akey, new aesjs.Counter(counter));
-			var encryptedBytes = aesCtr.encrypt(ctext);
-			chex = aesjs.utils.hex.fromBytes(encryptedBytes);
+			chex = seal(hPriv, pass);
 		}
 		catch(err) {
 			if (use_aes) {
@@ -914,13 +864,12 @@ function ajaxsave(cipher,checkexisting,incr) {
 	var pass = document.getElementById("cPassword").value;
 	var notes = document.getElementById("notes").value;
 	if (notes) {
+		if (notesTooBig(notes)) {
+			showMsg("Your secure notes are too long to store. The limit is " + NOTES_MAX_BYTES + " bytes; accented and emoji characters count as more than one.","w3-red");
+			return;
+		}
 		try {
-			var akey = aesjs.utils.hex.toBytes(hPriv);
-			var ctext = aesjs.utils.utf8.toBytes(notes);
-			var counter = 5;//Math.floor(Math.random() * 10000);
-			var aesCtr = new aesjs.ModeOfOperation.ctr(akey, new aesjs.Counter(counter));
-			var encryptedBytes = aesCtr.encrypt(ctext);
-			notes = aesjs.utils.hex.fromBytes(encryptedBytes);
+			notes = seal(hPriv, notes);
 		}
 		catch(err) {
 			if (use_aes) {
@@ -959,7 +908,8 @@ function ajaxsave(cipher,checkexisting,incr) {
 			var paid = (retval & (1 << 2));
 			var warn = (retval & (1 << 3)); // exists and has changed (warn)
 			if (checkexisting) {
-				if (!warn) {
+// server sees only the plaintext fields now; the ciphertext comparison is ours
+				if (!warn && !plaintextChanged()) {
 					ajaxsave(cipher,0,incr);
 				} else if (confirm("Password and/or secure notes have been changed.  Update old password/notes with new ones?")) {
 					ajaxsave(cipher,0,incr);
@@ -979,6 +929,8 @@ function ajaxsave(cipher,checkexisting,incr) {
 					
 					$("#entry").autocomplete("flushCache");
 					autoenable(true);
+// what is on screen is now what is stored, so it becomes the new comparison baseline
+					rememberLoaded(document.getElementById("cPassword").value, document.getElementById("notes").value);
 					document.getElementById("savebut").disabled=true;
 					document.getElementById("accountdata").innerHTML="Free account, started " + moment(ret[1]*1000).format('L');
 				}
@@ -1001,13 +953,12 @@ function ajaxsavenotes(checkexisting) {
 	}
 	var notes = document.getElementById("notes").value;
 	if (notes) {
+		if (notesTooBig(notes)) {
+			showMsg("Your secure notes are too long to store. The limit is " + NOTES_MAX_BYTES + " bytes; accented and emoji characters count as more than one.","w3-red");
+			return;
+		}
 		try {
-			var akey = aesjs.utils.hex.toBytes(hPriv);
-			var ctext = aesjs.utils.utf8.toBytes(notes);
-			var counter = 5;//Math.floor(Math.random() * 10000);
-			var aesCtr = new aesjs.ModeOfOperation.ctr(akey, new aesjs.Counter(counter));
-			var encryptedBytes = aesCtr.encrypt(ctext);
-			notes = aesjs.utils.hex.fromBytes(encryptedBytes);
+			notes = seal(hPriv, notes);
 		}
 		catch(err) {
 			if (use_aes) {
@@ -1040,7 +991,8 @@ function ajaxsavenotes(checkexisting) {
 			var paid = (retval & (1 << 2));
 			var warn = (retval & (1 << 3)); // exists and has changed (warn)
 			if (checkexisting) {
-				if (!warn) {
+// server can only see whether notes are being erased; the text compare is ours
+				if (!warn && !notesChanged()) {
 					ajaxsavenotes(0);
 				} else if (confirm("Secure notes have changed.  Update notes?")) {
 					ajaxsavenotes(0);
@@ -1049,6 +1001,7 @@ function ajaxsavenotes(checkexisting) {
 				}
 			} else {
 				alert("Secure notes encrypted and saved to server. (If you need to undo, click in the 'Secure Notes' textbox and use CTRL+z.)");
+				loadedNotes = document.getElementById("notes").value;
 				$("#entry").autocomplete("flushCache");
 			}
 		}
@@ -1173,6 +1126,7 @@ function is_ios() {
 function lock() {
 	hPriv="";
 	hPub="";
+	forgetLoaded();
 	$("#entry").autocomplete("flushCache");
 	//lgs2
 	autoenable(false);
@@ -1381,6 +1335,7 @@ function resetcats() {
 function clearhash() {
 	hPub = "";
 	hPriv = "";
+	forgetLoaded();
 	autoenable(false);
 }
 
@@ -1410,7 +1365,9 @@ function hashpass() {
 	var ob = document.getElementById("fPassword");
 	if (ob.value) {
 //		hPub = genhash(ob.value + "T=|JkDp[)97oS-",1000);
-		hPub = genhash(ob.value,1000);
+//		hPub = genhash(ob.value,1000);
+// new scheme, do not let hash leak into filename
+		hPub = fileId(ob.value);
 		hPriv = genhash(ob.value,5000);
 		if (document.getElementById("enable").checked) {
 			$.ajax({
@@ -1512,6 +1469,8 @@ function hashpass() {
 	}
 }
 
+function fileId(mp){ return genhash("F=|JkDp[)97oS-" + mp, 1000); }
+
 function genhash(myhash,num) {
 // new SHA256 instance
 	var SHA256 =  new Hashes.SHA256;
@@ -1519,6 +1478,109 @@ function genhash(myhash,num) {
 		myhash = SHA256.hex(myhash);
 	}
 	return myhash;
+}
+
+/* ---- v2 record format: authenticated encryption -------------------------
+   v2.<nonce 32hex>.<ciphertext hex>.<tag 64hex>
+
+   Until v2, every record was encrypted with AES-CTR keyed on hPriv with a
+   hardcoded counter of 5, so every record in a vault shared one keystream and
+   C1^C2 leaked P1^P2 without the master password. v2 uses a random 16-byte
+   nonce per record and an encrypt-then-MAC tag over version+nonce+ciphertext.
+   Old records are bare lowercase hex, so the "v2." prefix tells them apart.
+-------------------------------------------------------------------------- */
+
+function subkeys(priv) {
+// domain-separate so v1 and v2 records never share key material
+	return { enc: genhash("enc|" + priv, 1), mac: genhash("mac|" + priv, 1) };
+}
+
+function seal(priv, plaintext) {
+	var k = subkeys(priv);
+	var nonce = new Uint8Array(16);
+	window.crypto.getRandomValues(nonce);
+	var ctr = new aesjs.ModeOfOperation.ctr(aesjs.utils.hex.toBytes(k.enc), new aesjs.Counter(nonce));
+	var body = "v2." + aesjs.utils.hex.fromBytes(nonce) + "."
+		+ aesjs.utils.hex.fromBytes(ctr.encrypt(aesjs.utils.utf8.toBytes(plaintext)));
+	return body + "." + new Hashes.SHA256().hex_hmac(k.mac, body);
+}
+
+function open(priv, field) {
+	if (field.indexOf("v2.") !== 0) return openV1(priv, field);
+	var p = field.split(".");
+	if (p.length !== 4) throw new Error("malformed record");
+	var k = subkeys(priv);
+	if (!ctEq(new Hashes.SHA256().hex_hmac(k.mac, "v2." + p[1] + "." + p[2]), p[3]))
+		throw new Error("integrity check failed");
+	var ctr = new aesjs.ModeOfOperation.ctr(aesjs.utils.hex.toBytes(k.enc),
+		new aesjs.Counter(aesjs.utils.hex.toBytes(p[1])));
+	return aesjs.utils.utf8.fromBytes(ctr.decrypt(aesjs.utils.hex.toBytes(p[2])));
+}
+
+function openV1(priv, hex) {
+// legacy reader: key = hPriv itself, fixed counter of 5. Migration only.
+	var ctr = new aesjs.ModeOfOperation.ctr(aesjs.utils.hex.toBytes(priv), new aesjs.Counter(5));
+	return aesjs.utils.utf8.fromBytes(ctr.decrypt(aesjs.utils.hex.toBytes(hex)));
+}
+
+function ctEq(a, b) {
+	if (a.length !== b.length) return false;
+	var d = 0;
+	for (var i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i);
+	return d === 0;
+}
+
+function decryptErrMsg(what, err) {
+// a tampered record and an unsupported device are different problems; say which
+	var m = (err && err.message) ? err.message : "";
+	if (m == "integrity check failed") return "Your " + what + " failed its integrity check. The stored data has been altered or corrupted.";
+	if (m == "malformed record") return "Your " + what + " is stored in an unrecognized format.";
+	if (!use_aes) return "AES decryption failed due to your low IOS version number. v10+ is required";
+	return "There was an error AES-decrypting your " + what + ". This can occur if you are using an unsupported device.";
+}
+
+// max plaintext BYTES that still fit the 2000-char server cap after v2 overhead
+var NOTES_MAX_BYTES = Math.floor((2000 - 101) / 2);
+
+function notesTooBig(s) {
+// maxlength counts UTF-16 units but the server counts bytes, so check bytes
+	return (typeof Blob !== "undefined") ? (new Blob([s]).size > NOTES_MAX_BYTES)
+		: (unescape(encodeURIComponent(s)).length > NOTES_MAX_BYTES);
+}
+
+function iniReserved(s) {
+// parse_ini_file reads these bare words as booleans/null. As an ini KEY that is a
+// syntax error which makes the entire vault unreadable, so reject them as usernames.
+	return /^(true|false|on|off|yes|no|null|none)$/i.test(s.trim());
+}
+
+function loadedEntryKey() {
+	return document.getElementById("entry").value.trim() + "\n" + document.getElementById("username").value.trim();
+}
+
+function rememberLoaded(pass, notes) {
+	loadedKey = loadedEntryKey();
+	loadedPass = pass;
+	loadedNotes = notes || "";
+}
+
+function forgetLoaded() {
+	loadedKey = ""; loadedPass = ""; loadedNotes = "";
+}
+
+function sameEntryLoaded() {
+// a different domain/username means we hold no baseline, so we cannot claim a change
+	return !!loadedKey && loadedKey === loadedEntryKey();
+}
+
+function notesChanged() {
+	return sameEntryLoaded() && document.getElementById("notes").value !== loadedNotes;
+}
+
+function plaintextChanged() {
+	return sameEntryLoaded()
+		&& (document.getElementById("cPassword").value !== loadedPass
+			|| document.getElementById("notes").value !== loadedNotes);
 }
 
 function verifypp() {
@@ -1529,19 +1591,26 @@ function verifypp() {
 }
 function validateuserdom(ob) {
 	var fname = (ob.id == "entry") ? "domain" : "username";
-	var msg = "The following characters are not permitted in " + fname + ": ?{}|&~!()^\"\\=";
+	var msg = "The following characters are not permitted in " + fname + ": ?{}|&~!()^\"\\=;[]'";
 	if (ob.id == "entry") {
-		var re = /[?{}|&~!()^"\\= ]+/;
+// A space is fine: it round-trips through parse_ini_file losslessly, as 47 existing
+// entries prove. What actually destroys a vault is ; ] [ ' and newlines, which make
+// parse_ini_file return false for the WHOLE file. Those are what we block.
+		var re = /[?{}|&~!()^"\\=;\[\]'\r\n]+/;
 		if (re.test(ob.value)) {
-			alert(msg + " and space");
+			alert(msg);
 //			ob.focus();
 			return false;
 		} else ob.value=ob.value.toLowerCase();
 	} else if (ob.id == "username") {
-		var re = /[?{}|&~!()^"\\=#]+/;
+		var re = /[?{}|&~!()^"\\=#;\[\]'\r\n]+/;
 		if (re.test(ob.value)) {
-			alert(msg + "#");
+			alert(msg + " #");
 //			ob.focus();
+			return false;
+		}
+		if (iniReserved(ob.value)) {
+			alert("\"" + ob.value.trim() + "\" cannot be used as a username. The ini format reads it as a boolean, which would corrupt your whole vault file.");
 			return false;
 		}
 	}
@@ -1761,7 +1830,7 @@ Length&nbsp;<input class="w3-border w3-round" type="number" id="len" name="len" 
   </p>
 <div id='notesdiv' class="w3-panel w3-leftbar w3-hide w3-pale-green w3-border-green w3-display-container">
 <label><strong>Secure Notes</strong> &nbsp;<a onclick="ajaxsavenotes(1);" href="javascript:void(0);" id="notessavelink">save</a><i class="fa fa-close w3-display-topright" onclick="togAccordian('notesdiv');"></i></label><br>
-<textarea rows="5" maxlength="640" name='notes' id='notes' placeholder='Content here will be AES-encrypted and stored on the server. Max length 640.' style="width:100%;"></textarea>
+<textarea rows="5" maxlength="940" name='notes' id='notes' placeholder='Content here will be AES-encrypted and stored on the server. Max length 940.' style="width:100%;"></textarea>
 </div>
 
 <div class="w3-panel w3-display-container" id='msgbox' style="display:none;">

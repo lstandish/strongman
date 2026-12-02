@@ -57,13 +57,19 @@ var exists = (retval & (1 << 3)); // check only: domain  + username has stored p
 	if ($aes_expire - $start_date > $trial_secs) $retval += 4; // paid account
 // when checking bits, enclose in parens before negating
 	if (!($retval & 1)) {
-		if (is_string($notes) and strlen($notes) < 1280) {
+// reject chars that corrupt the ini file: the standard blacklist plus ; = ' , which
+// truncate the value, break parse_ini_file, or destroy the comma field layout
+		if (is_string($notes) and strlen($notes) < 2000 and preg_match('/[?{}|&~!()^";=\',]/',$notes) === 0) {
 			$warn = false;
 			$changed = true;
 			if (isset($config_data[$domain][$user])) {
 				$onotes = explode(",",$config_data[$domain][$user])[3];
-				$changed = ($notes != $onotes);
-				$warn = $changed;
+// Since v2 the notes ciphertext carries a fresh random nonce, so it differs on every
+// save even when the text is identical - comparing it here would warn every time.
+// Only presence is still meaningful server-side; the client compares the decrypted
+// text and prompts. Warn only when existing notes would be erased.
+				$changed = true;
+				$warn = (strlen($onotes) > 0 and strlen($notes) == 0);
 				if ($check) {
 					if ($warn) $retval += 8;
 				} elseif ($changed) {
