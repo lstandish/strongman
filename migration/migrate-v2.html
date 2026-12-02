@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Strongman vault migration v1 &rarr; v2</title>
+<style>
+ body { font: 15px/1.5 system-ui, sans-serif; margin: 0 auto; max-width: 60em; padding: 1.5em; }
+ h1 { font-size: 1.4em; }
+ .warn { background: #fff3cd; border-left: 5px solid #e0a800; padding: .8em 1em; margin: 1em 0; }
+ .bad { background: #f8d7da; border-left: 5px solid #dc3545; padding: .8em 1em; margin: 1em 0; }
+ .good { background: #d4edda; border-left: 5px solid #28a745; padding: .8em 1em; margin: 1em 0; }
+ input[type=password] { font-size: 1em; padding: .4em; width: 28em; max-width: 100%; }
+ button { font-size: 1em; padding: .5em 1.1em; margin-right: .5em; }
+ button[disabled] { opacity: .45; }
+ table { border-collapse: collapse; width: 100%; margin-top: 1em; font-size: 13px; }
+ th, td { border: 1px solid #ccc; padding: .3em .5em; text-align: left; vertical-align: top; }
+ th { background: #eee; }
+ td.err { background: #f8d7da; }
+ code { background: #f4f4f4; padding: 0 .25em; }
+ #out { overflow-x: auto; }
+</style>
+</head>
+<body>
+<h1>Strongman vault migration &mdash; v1 to v2</h1>
+
+<p>Re-encrypts every stored custom password and secure note in one vault. The old scheme
+used a hardcoded AES-CTR counter of 5, so every record in a vault shared one keystream
+and two ciphertexts could be XORed together to recover plaintext without the master
+password. The new format uses a random nonce per record plus an HMAC-SHA256
+authentication tag.</p>
+
+<div class="warn">
+<strong>Back up <code>data-source/</code> before writing.</strong> This rewrites the whole
+vault file. Run the dry run first &mdash; it decrypts everything and reports, without
+writing a single byte. Delete this page when the migration is done.
+</div>
+
+<p><label>Master password<br><input type="password" id="mp" autocomplete="off"
+  placeholder="master password for the vault to migrate"></label></p>
+<p>
+  <button id="dry">1. Dry run (no writes)</button>
+  <button id="go" disabled>2. Write migrated vault</button>
+</p>
+<div id="msg"></div>
+<div id="out"></div>
+
+<script src="../js/hashes.min.js"></script>
+<script src="../js/aes-js.min.js"></script>
+<script>
+// These four functions are copied verbatim from index.php. Keep them in sync.
+function genhash(myhash,num) {
+	var SHA256 = new Hashes.SHA256;
+	for (var i= 0; i<num; i++) { myhash = SHA256.hex(myhash); }
+	return myhash;
+}
+function fileId(mp){ return genhash("F=|JkDp[)97oS-" + mp, 1000); }
+function subkeys(priv) {
+	return { enc: genhash("enc|" + priv, 1), mac: genhash("mac|" + priv, 1) };
+}
+function seal(priv, plaintext) {
+	var k = subkeys(priv);
+	var nonce = new Uint8Array(16);
+	window.crypto.getRandomValues(nonce);
+	var ctr = new aesjs.ModeOfOperation.ctr(aesjs.utils.hex.toBytes(k.enc), new aesjs.Counter(nonce));
+	var body = "v2." + aesjs.utils.hex.fromBytes(nonce) + "."
+		+ aesjs.utils.hex.fromBytes(ctr.encrypt(aesjs.utils.utf8.toBytes(plaintext)));
+	return body + "." + new Hashes.SHA256().hex_hmac(k.mac, body);
+}
+function openV1(priv, hex) {
+	var ctr = new aesjs.ModeOfOperation.ctr(aesjs.utils.hex.toBytes(priv), new aesjs.Counter(5));
+	return aesjs.utils.utf8.fromBytes(ctr.decrypt(aesjs.utils.hex.toBytes(hex)));
+}
+
+var pending = null;   // entries prepared by the dry run
+
+function post(url, fields) {
+	return new Promise(function(res, rej) {
+		var x = new XMLHttpRequest();
+		x.open("POST", url, true);
+		x.setRequestHeader("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8");
+		x.onload = function(){ (x.status === 200) ? res(x.responseText) : rej(new Error("HTTP " + x.status)); };
+		x.onerror = function(){ rej(new Error("network error")); };
+		x.send(new URLSearchParams(fields).toString());
+	});
+}
+function esc(s){ return String(s).replace(/[&<>]/g, function(c){ return {"&":"&amp;","<":"&lt;",">":"&gt;"}[c]; }); }
+function say(html, cls){ document.getElementById("msg").innerHTML = '<div class="' + cls + '">' + html + '</div>'; }
+
+document.getElementById("dry").onclick = function() {
+	var mp = document.getElementById("mp").value;
+	if (!mp) { say("Enter the master password first.", "bad"); return; }
+	document.getElementById("go").disabled = true;
+	pending = null;
+	say("Reading vault...", "warn");
+
+	var hPub = fileId(mp), hPriv = genhash(mp, 5000);
+	post("../ajax/ajax-json-list.php", { hPass: hPub, domainUser: "" }).then(function(text) {
+		var data;
+		try { data = JSON.parse(text); }
+		catch (e) { say("The server did not return JSON. Response was:<br><code>" + esc(text.slice(0,400)) + "</code>", "bad"); return; }
+
+		var items = [];
+		for (var k in data) if (data[k] && data[k].length) items = items.concat(data[k]);
+		if (!items.length) {
+			say("No entries found for that master password. Nothing to migrate &mdash; check the password.", "bad");
+			return;
+		}
+
+		var rows = [], entries = [], errors = 0, already = 0, converted = 0;
+		for (var i = 0; i < items.length; i++) {
+			var it = items[i], a = it.opts.split(","), r = { dom: it.dom, usr: it.usr, notes: "", pass: "", err: "" };
+			try {
+				if (a[3]) {
+					if (a[3].indexOf("v2.") === 0) { r.notes = "already v2"; already++; }
+					else { var pn = openV1(hPriv, a[3]); a[3] = seal(hPriv, pn); r.notes = pn.length + " chars → " + a[3].length; converted++; }
+				} else r.notes = "—";
+				// index 5 is the password only when the record actually has one
+				if (a.length > 5 && a[5]) {
+					if (a[5].indexOf("v2.") === 0) { r.pass = "already v2"; already++; }
+					else { var pp = openV1(hPriv, a[5]); a[5] = seal(hPriv, pp); r.pass = pp.length + " chars → " + a[5].length; converted++; }
+				} else r.pass = "—";
+				if (a[3] && a[3].length >= 2000) { r.err = "notes too long (" + a[3].length + ")"; errors++; }
+				if (a.length > 5 && a[5] && a[5].length >= 1000) { r.err = "password too long (" + a[5].length + ")"; errors++; }
+			} catch (e) {
+				r.err = e.message || String(e); errors++;
+			}
+			rows.push(r);
+			// fields 0,1,2 and 4 are copied verbatim. The account-import path in index.php
+			// hardcodes "15,14,1" instead, which would reset every record's settings.
+			entries.push({ user: it.usr, domain: it.dom, opts: a.join(",") });
+		}
+
+		var html = '<table><tr><th>#</th><th>domain</th><th>username</th><th>notes</th><th>password</th><th>problem</th></tr>';
+		for (var j = 0; j < rows.length; j++) {
+			html += '<tr><td>' + (j+1) + '</td><td>' + esc(rows[j].dom) + '</td><td>' + esc(rows[j].usr) +
+				'</td><td>' + esc(rows[j].notes) + '</td><td>' + esc(rows[j].pass) + '</td><td' +
+				(rows[j].err ? ' class="err"' : '') + '>' + esc(rows[j].err || "") + '</td></tr>';
+		}
+		document.getElementById("out").innerHTML = html + '</table>';
+
+		if (errors) {
+			say(errors + " entr" + (errors===1?"y":"ies") + " could not be converted (see the table). " +
+				"Nothing has been written. Fix these before migrating &mdash; a wrong master password is the usual cause.", "bad");
+			return;
+		}
+		if (items.length === 1) {
+			say("This vault has a single entry. The server only preserves original timestamps " +
+				"when more than one entry is posted, so its last-changed date would reset. Migrate it by hand instead.", "bad");
+			return;
+		}
+		pending = { hPub: hPub, entries: entries, count: items.length };
+		say("Dry run OK. " + items.length + " entries read, " + converted + " field(s) converted" +
+			(already ? ", " + already + " already v2" : "") +
+			". <strong>Nothing has been written yet.</strong> Back up <code>data-source/</code>, then press 2.", "good");
+		document.getElementById("go").disabled = false;
+	}).catch(function(e) { say("Failed to read the vault: " + esc(e.message), "bad"); });
+};
+
+document.getElementById("go").onclick = function() {
+	if (!pending) { say("Run the dry run first.", "bad"); return; }
+	if (!confirm("Rewrite the vault file for " + pending.count + " entries?\n\nMake sure data-source/ is backed up.")) return;
+	document.getElementById("go").disabled = true;
+	say("Writing...", "warn");
+	post("../ajax/ajax-json-store.php", {
+		hPass: JSON.stringify(pending.hPub),
+		check: JSON.stringify(0),
+		entries: JSON.stringify(pending.entries)
+	}).then(function(text) {
+		say("Vault written. Server replied <code>" + esc(text.trim()) + "</code>.<br>" +
+			"Now re-run the dry run: every field should report <em>already v2</em>. " +
+			"Then open Strongman and confirm a few entries decrypt correctly.", "good");
+		pending = null;
+	}).catch(function(e) { say("Write failed: " + esc(e.message) + " &mdash; the vault may be unchanged, check your backup.", "bad"); });
+};
+</script>
+</body>
+</html>
