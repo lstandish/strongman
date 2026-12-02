@@ -1,10 +1,9 @@
 <?php
 /*
 Strongman Password Manager
-Copyright 2023 Lloyd Standish
-contact: lloyd@standishco.com
+Copyright 2026 Lloyd Standish
 source: https://github.com/lstandish/strongman/
-website: https://strongman.standish.site
+website: https://strongman.standish.xyz
 
 This file is part of Strongman.
 
@@ -27,7 +26,7 @@ This file is part of Strongman.
 header("Cache-Control: no-cache, no-store, must-revalidate"); // HTTP 1.1.
 header("Pragma: no-cache"); // HTTP 1.0.
 header("Expires: 0"); // Proxies
-$smversion = "1.48";
+$smversion = "1.50";
 ?>
 <!DOCTYPE html>
 <html>

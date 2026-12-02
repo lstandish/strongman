@@ -23,6 +23,9 @@ This file is part of Strongman.
 */
     $test = strtolower($_POST["domainUser"]);
     $hashPass = $_POST["hPass"];
+// hPass becomes a filename: anything but a 64-hex vault id would let a request read,
+// write or delete files outside data-source/ (e.g. "../index.php", ".htaccess")
+    if (!is_string($hashPass) or !preg_match('/^[0-9a-f]{64}$/', $hashPass)) { http_response_code(400); exit; }
     $datapath = dirname(__FILE__,2) . "/data-source";
 	$result = array();
 

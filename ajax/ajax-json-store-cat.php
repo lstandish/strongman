@@ -22,6 +22,9 @@ This file is part of Strongman.
     along with Strongman.  If not, see <https://www.gnu.org/licenses/>.
 */
     $hashPass = json_decode(stripslashes($_POST["hPass"]));
+// hPass becomes a filename: anything but a 64-hex vault id would let a request read,
+// write or delete files outside data-source/ (e.g. "../index.php", ".htaccess")
+    if (!is_string($hashPass) or !preg_match('/^[0-9a-f]{64}$/', $hashPass)) { http_response_code(400); exit; }
     $domain = json_decode(stripslashes($_POST["domain"]));
     $cat = (int) json_decode(stripslashes($_POST["cat"]));
     $user = json_decode(stripslashes($_POST["user"]));

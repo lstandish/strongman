@@ -37,6 +37,9 @@ function remove_ct ($opts) {
 	return implode(",",$awork);
 }
     $hashPass = json_decode(stripslashes($_POST["hPass"]));
+// hPass becomes a filename: anything but a 64-hex vault id would let a request read,
+// write or delete files outside data-source/ (e.g. "../index.php", ".htaccess")
+    if (!is_string($hashPass) or !preg_match('/^[0-9a-f]{64}$/', $hashPass)) { http_response_code(400); exit; }
     $check = json_decode(stripslashes($_POST["check"]));
     $entries = json_decode(stripslashes($_POST["entries"]),true);
 
@@ -97,13 +100,18 @@ var exists = (retval & (1 << 3)); // check only: domain  + username has stored p
 			if (strlen($user) > 70 ) continue;
 			$options = $entry["opts"];
 			$awork = explode(",",$options);
-			$cont = (sizeof($awork)<7);
+// fields 0-2 must be plain digits: PHP 8 compares "10<?php..." to 16 as strings and passes it
+			$cont = (sizeof($awork) >= 5 and sizeof($awork) < 7
+				and preg_match('/^[0-9]+$/', $awork[0]) and preg_match('/^[0-9]+$/', $awork[1])
+				and preg_match('/^[0-9]+$/', $awork[2]));
 			if ($cont) {
 				$cont = ($awork[0] > 0 and $awork[0] < 16);
 				if ($cont) $cont = ($awork[1] > 3 and $awork[1] < 35);
 				if ($cont) $cont = ($awork[2] > -1 and $awork[2] < 100);
 				if ($cont) $cont = (preg_match('/[?{}|&~!()^"]/',$awork[3]) === 0 and strlen($awork[3])<2000);
 				if ($cont and sizeof($awork)>5) $cont = (preg_match('/[?{}|&~!()^"]/',$awork[5]) === 0 and strlen($awork[5])<1000);
+// category is written verbatim into the vault, so it must be the 0-9 index the page sends
+				if ($cont) $cont = (isset($awork[4]) and preg_match('/^[0-9]$/', $awork[4]));
 			}
 			if (!$cont) continue;
 			$warn = false;
