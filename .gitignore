@@ -8,3 +8,4 @@
 /data-source.bak.*/
 # v2 migration test suite - untracked for now; commit it if you want it kept
 /migration-tests/
+/temp/
